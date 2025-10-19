@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Artyy Crochet</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Inter Font -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap" rel="stylesheet">
+    <!-- Load Firebase Modules -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, addDoc, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Set Firebase logging level to help debug connection issues
+        setLogLevel('debug'); // <-- ADDED DEBUG LOGGING
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let state = {
+            currentPage: 'home',
+            userId: null,
+            isAdmin: false,
+            isEditing: false,
+            crochetProjects: [],
+            beadedProjects: [],
+            showOrderModal: false,
+            loading: true,
+            error: null,
+            orderMessage: ''
+        };
+
+        // --- Firebase Initialization and Authentication ---
+        window.setupFirebaseAndAuth = async () => {
+            if (!firebaseConfig) {
+                console.error("Firebase config not available.");
+                // --- MODIFIED ERROR MESSAGE AND LOADING STATE FOR LOCAL EXECUTION ---
+                state.error = "Firebase configuration is missing. To run this app locally, you must provide your Firebase project's config manually in the code.";
+                state.loading = false; 
+                // --------------------------------------------------------------------
+                renderApp();
+                return;
+            }
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                window.db = db; // Attach to window for global access
+
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        console.log('Firebase Auth State: User signed in, UID:', user.uid); // <-- ADDED LOG
+                        state.userId = user.uid;
+                        await checkAdminStatus(user.uid);
+                        // Start listening for project data after auth is ready
+                        loadProjects(user.uid);
+                    } else {
+                        console.log('Firebase Auth State: No user signed in (should be temporary).'); // <-- ADDED LOG
+                        state.userId = null;
+                        state.isAdmin = false;
+                        state.loading = false;
+                        renderApp();
+                    }
+                });
+
+            } catch (e) {
+                console.error("Error setting up Firebase or Authentication:", e);
+                state.error = "Failed to initialize the application.";
+                state.loading = false;
+                renderApp();
+            }
+        };
+
+        // --- Admin Check and Setup ---
+        const checkAdminStatus = async (currentUid) => {
+            const adminDocRef = doc(db, `artifacts/${appId}/public/data/config/owner`);
+            try {
+                const docSnap = await getDoc(adminDocRef);
+
+                if (docSnap.exists()) {
+                    const ownerData = docSnap.data();
+                    const ownerId = ownerData.id;
+                    if (ownerId === currentUid) {
+                        state.isAdmin = true;
+                        console.log('Admin check: User is Admin.');
+                    } else {
+                        state.isAdmin = false;
+                        console.log('Admin check: User is not Admin.');
+                    }
+                } else {
+                    // First time loading: set current user as the admin
+                    await setDoc(adminDocRef, { id: currentUid });
+                    state.isAdmin = true;
+                    console.log('Admin check: Initializing Admin ID.');
+                }
+            } catch (e) {
+                console.error("Error checking/setting admin status:", e);
+                state.error = "Could not verify admin status.";
+            }
+        };
+
+        // --- Data Loading (Realtime) ---
+        const loadProjects = (userId) => {
+            const projectColRef = collection(db, `artifacts/${appId}/public/data/projects`);
+
+            onSnapshot(projectColRef, (snapshot) => {
+                console.log('Firestore Snapshot received. Documents:', snapshot.docs.length); // <-- ADDED LOG
+
+                const projects = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+                let crochet = projects.filter(p => p.page === 'crochet').sort((a, b) => a.order - b.order);
+                let beaded = projects.filter(p => p.page === 'beaded').sort((a, b) => a.order - b.order);
+
+                let shouldInitializeCrochet = false;
+                let shouldInitializeBeaded = false;
+                
+                // Initialize if empty for admin
+                if (state.isAdmin && crochet.length === 0) {
+                     crochet.push(createNewProject('crochet', 0));
+                     shouldInitializeCrochet = true;
+                }
+                if (state.isAdmin && beaded.length === 0) {
+                     beaded.push(createNewProject('beaded', 0));
+                     shouldInitializeBeaded = true;
+                }
+
+                state.crochetProjects = crochet;
+                state.beadedProjects = beaded;
+                state.loading = false;
+                renderApp();
+
+                // If initialization happened, call the correctly defined save function
+                // It uses the newly updated global state arrays (state.crochetProjects/state.beadedProjects)
+                if (shouldInitializeCrochet) {
+                    window.saveProjects('crochet');
+                }
+                if (shouldInitializeBeaded) {
+                    window.saveProjects('beaded');
+                }
+            }, (error) => {
+                console.error("Error listening to projects:", error);
+                state.error = "Failed to load project data in real-time.";
+                state.loading = false;
+                renderApp();
+            });
+        };
+
+        // --- Data Saving (Admin Only) ---
+        window.saveProjects = async (page) => {
+            if (!state.isAdmin) return;
+            const projectsToSave = page === 'crochet' ? state.crochetProjects : state.beadedProjects;
+
+            try {
+                const batch = [];
+                for (let i = 0; i < projectsToSave.length; i++) {
+                    const project = projectsToSave[i];
+                    project.order = i; // Ensure correct order is saved
+                    const docRef = project.id.startsWith('new-')
+                        ? doc(collection(db, `artifacts/${appId}/public/data/projects`))
+                        : doc(db, `artifacts/${appId}/public/data/projects/${project.id}`);
+
+                    // Use setDoc for new items and updateDoc for existing, but setDoc with merge is simpler
+                    batch.push(setDoc(docRef, project, { merge: true }));
+                }
+
+                await Promise.all(batch);
+
+                state.isEditing = false;
+                renderApp();
+                state.orderMessage = 'Changes saved successfully!';
+                showTempMessage('Changes saved successfully!');
+            } catch (e) {
+                console.error("Error saving projects:", e);
+                state.orderMessage = 'Failed to save changes.';
+                showTempMessage('Failed to save changes.', true);
+            }
+        };
+
+        // --- Order Submission ---
+        window.submitOrder = async (orderData) => {
+            try {
+                // Orders are private and should be saved under the Admin's UID for them to view
+                const adminDocRef = await getDoc(doc(db, `artifacts/${appId}/public/data/config/owner`));
+                const ownerId = adminDocRef.exists() ? adminDocRef.data().id : 'no-admin-found';
+
+                const orderColRef = collection(db, `artifacts/${appId}/users/${ownerId}/orders`);
+                await addDoc(orderColRef, {
+                    ...orderData,
+                    timestamp: new Date(),
+                    viewerId: state.userId // Record who placed the order
+                });
+
+                state.orderMessage = 'Order placed successfully! I will get back to you soon.';
+                document.getElementById('orderForm').reset();
+                showTempMessage('Order placed successfully! I will get back to you soon.');
+            } catch (e) {
+                console.error("Error submitting order:", e);
+                state.orderMessage = 'Failed to place order. Please try again.';
+                showTempMessage('Failed to place order. Please try again.', true);
+            }
+        };
+
+        // --- Admin Functions ---
+        const createNewProject = (page, order) => ({
+            id: `new-${Date.now()}-${Math.random().toString(36).substring(2)}`,
+            page,
+            imageUrl: 'https://placehold.co/400x400/FFD1DC/333?text=Click+to+Upload',
+            caption: 'Admin: Click "Update" to edit this text box!',
+            order // New field for manual sorting/ordering
+        });
+
+        window.addPhotoSlot = (page) => {
+            if (!state.isAdmin) return;
+
+            const targetArray = page === 'crochet' ? state.crochetProjects : state.beadedProjects;
+            targetArray.push(createNewProject(page, targetArray.length));
+            renderApp();
+        };
+
+        window.toggleEditMode = () => {
+            if (!state.isAdmin) return;
+            // If currently in edit mode, save changes before exiting
+            if (state.isEditing) {
+                window.saveProjects(state.currentPage === 'crochet-projects' ? 'crochet' : 'beaded');
+            } else {
+                state.isEditing = true;
+                renderApp();
+            }
+        };
+
+        // --- UI State Management ---
+        window.navigate = (page) => {
+            state.currentPage = page;
+            state.isEditing = false; // Always exit editing mode when changing pages
+            state.showOrderModal = false;
+            state.orderMessage = '';
+            renderApp();
+        };
+
+        window.toggleOrderModal = (show) => {
+            state.showOrderModal = show;
+            state.orderMessage = '';
+            renderApp();
+        };
+
+        window.handleCaptionChange = (page, index, value) => {
+            const targetArray = page === 'crochet' ? state.crochetProjects : state.beadedProjects;
+            if (targetArray[index]) {
+                targetArray[index].caption = value;
+            }
+        };
+
+        // --- File Upload Simulation (Base64) ---
+        window.handleImageUpload = (e, page, index) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                const targetArray = page === 'crochet' ? state.crochetProjects : state.beadedProjects;
+                if (targetArray[index]) {
+                    targetArray[index].imageUrl = event.target.result;
+                    // Auto-save the change immediately if in editing mode
+                    if (state.isEditing) {
+                        saveProjects(page);
+                    } else {
+                        renderApp();
+                    }
+                }
+            };
+            reader.readAsDataURL(file);
+        };
+
+        // --- Helper: Temporary Message Display ---
+        function showTempMessage(message, isError = false) {
+            const container = document.getElementById('message-container');
+            if (!container) return;
+
+            container.innerHTML = `
+                <div class="fixed top-4 right-4 z-50 p-4 rounded-lg shadow-xl ${isError ? 'bg-red-500' : 'bg-pink-600'} text-white transition-opacity duration-300 opacity-100">
+                    ${message}
+                </div>
+            `;
+            setTimeout(() => {
+                container.innerHTML = '';
+            }, 3000);
+        }
+
+        // --- Main Render Function ---
+        window.renderApp = () => {
+            const appRoot = document.getElementById('app-root');
+            if (!appRoot) return;
+
+            // Define the colors and floral background
+            const primaryPink = 'pink-400';
+            const secondaryPink = 'pink-100';
+            const textGray = 'gray-700';
+
+            const OrderModal = `
+                <!-- Order Modal -->
+                <div id="order-modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-50 ${state.showOrderModal ? '' : 'hidden'}">
+                    <div class="bg-pink-200 p-8 rounded-xl shadow-2xl w-full max-w-md border-4 border-pink-400">
+                        <h2 class="text-2xl font-bold text-pink-700 mb-4">Place Your Custom Order</h2>
+                        <form id="orderForm" onsubmit="event.preventDefault(); window.handleOrderSubmit(event);">
+                            <div class="bg-white p-6 rounded-lg shadow-inner space-y-4">
+                                <section>
+                                    <label class="block text-pink-600 font-semibold mb-1">Your Name</label>
+                                    <input type="text" id="order-name" required placeholder="Name" class="w-full p-2 border border-pink-300 rounded focus:ring-pink-500 focus:border-pink-500 text-gray-800">
+                                </section>
+                                <section>
+                                    <label class="block text-pink-600 font-semibold mb-1">Your Email (Gmail)</label>
+                                    <input type="email" id="order-gmail" pattern=".*@gmail\\.com" required placeholder="your.name@gmail.com" class="w-full p-2 border border-pink-300 rounded focus:ring-pink-500 focus:border-pink-500 text-gray-800">
+                                </section>
+                                <section>
+                                    <label class="block text-pink-600 font-semibold mb-1">Project Request</label>
+                                    <textarea id="order-project-name" required placeholder="Describe the item you wish to order (e.g., A custom pink crochet bunny, a beaded sunflower bracelet)." rows="4" class="w-full p-2 border border-pink-300 rounded focus:ring-pink-500 focus:border-pink-500 text-gray-800"></textarea>
+                                </section>
+                            </div>
+                            <div class="flex justify-end mt-4">
+                                <button type="button" onclick="window.toggleOrderModal(false)" class="bg-gray-400 hover:bg-gray-500 text-white font-bold py-2 px-4 rounded-lg shadow-md mr-2 transition duration-200">
+                                    Cancel
+                                </button>
+                                <button type="submit" id="send-order-button" class="bg-pink-600 hover:bg-pink-700 text-white font-bold py-2 px-4 rounded-lg shadow-md transition duration-200">
+                                    Sent
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            `;
+
+            // --- Home Page ---
+            const HomePage = `
+                <div class="max-w-4xl mx-auto p-6 bg-white bg-opacity-90 rounded-xl shadow-xl">
+                    <h1 class="text-5xl font-extrabold text-${primaryPink} mb-6 text-center">Welcome to Artyy Crochet!</h1>
+                    <div class="text-${textGray} text-lg leading-relaxed space-y-4">
+                        <p class="text-2xl font-semibold text-pink-600">Hello there! I'm the heart and hands behind Artyy Crochet.</p>
+                        <p>
+                            Crocheting and beading aren't just hobbies for me—they're a passion and a way to bring warmth and color into the world. Every stitch, every bead, is placed with care and intention.
+                            I specialize in creating unique, handmade items, from cozy crochet amigurumi to delicate, sparkling beaded accessories. This space is a showcase of my journey and the beautiful, tactile art I love to create.
+                        </p>
+                        <p>
+                            Whether you're looking for a one-of-a-kind gift or a custom piece to brighten your home, I hope you find inspiration in my projects. Feel free to browse the gallery pages and see the latest creations! Thank you for supporting handmade art.
+                        </p>
+                        ${state.isAdmin ? `<p class="text-sm italic text-red-500">ADMIN VIEW: Your User ID is **${state.userId}**. You have the power to 'Update' content!</p>` : ''}
+                    </div>
+                </div>
+            `;
+
+            // --- Projects Page Renderer (for both Crochet and Beaded) ---
+            const renderProjectsPage = (pageName, projectArray) => {
+                const pageId = pageName.toLowerCase().replace(' ', '-');
+                const projectType = pageId.startsWith('crochet') ? 'crochet' : 'beaded';
+
+                const projectFrames = projectArray.map((project, index) => {
+                    // Unique ID for the file input linked to this frame
+                    const fileInputId = `${projectType}-file-${index}`;
+                    const captionId = `${projectType}-caption-${index}`;
+
+                    return `
+                        <div class="bg-white p-4 rounded-xl shadow-lg border border-pink-200 flex flex-col transition duration-300 hover:shadow-xl">
+                            <!-- Photo Frame / Image Display -->
+                            <div class="relative w-full aspect-square mb-3 overflow-hidden rounded-lg bg-pink-50">
+                                <img src="${project.imageUrl}" alt="${projectType} project" class="w-full h-full object-cover">
+
+                                <!-- Admin Upload Overlay -->
+                                ${state.isAdmin && state.isEditing ? `
+                                    <label for="${fileInputId}" class="absolute inset-0 bg-black bg-opacity-40 flex flex-col items-center justify-center text-white cursor-pointer opacity-0 hover:opacity-100 transition duration-300">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-8 w-8 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
+                                        <span class="text-sm font-semibold">Upload Photo</span>
+                                        <input type="file" id="${fileInputId}" accept="image/*" class="hidden" onchange="window.handleImageUpload(event, '${projectType}', ${index})">
+                                    </label>
+                                ` : ''}
+                            </div>
+
+                            <!-- Text Box -->
+                            <div class="flex-grow">
+                                ${state.isAdmin && state.isEditing ? `
+                                    <!-- Editable Text Box -->
+                                    <textarea id="${captionId}"
+                                        class="w-full p-2 border border-pink-300 rounded text-sm focus:ring-pink-500 focus:border-pink-500"
+                                        rows="3"
+                                        oninput="window.handleCaptionChange('${projectType}', ${index}, this.value)"
+                                    >${project.caption}</textarea>
+                                ` : `
+                                    <!-- View Only Text Box -->
+                                    <p class="text-${textGray} text-sm whitespace-pre-wrap p-2 border border-transparent rounded bg-pink-50">
+                                        ${project.caption}
+                                    </p>
+                                `}
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+
+                return `
+                    <div class="max-w-7xl mx-auto p-6">
+                        <h1 class="text-4xl font-extrabold text-pink-700 text-center mb-10">${pageName}</h1>
+                        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+                            ${projectFrames}
+                        </div>
+                        ${state.isAdmin ? `
+                            <div class="mt-10 flex justify-center">
+                                <button onclick="window.addPhotoSlot('${projectType}')" class="bg-pink-600 hover:bg-pink-700 text-white font-bold py-3 px-6 rounded-full shadow-lg transition duration-200 transform hover:scale-105" id="add-more-photos-button">
+                                    Add More Photos
+                                </button>
+                            </div>
+                        ` : ''}
+                    </div>
+                `;
+            };
+
+            // --- Order Page ---
+            const OrderPage = `
+                <div class="max-w-2xl mx-auto p-6 bg-white bg-opacity-90 rounded-xl shadow-2xl text-center">
+                    <h1 class="text-4xl font-extrabold text-pink-700 mb-6">Commission a Custom Piece</h1>
+                    <p class="text-lg text-gray-600 mb-8">Ready to bring your unique crochet or beaded vision to life? Click the button below to start your custom order request!</p>
+                    <button onclick="window.toggleOrderModal(true)" class="bg-pink-600 hover:bg-pink-700 text-white font-bold py-4 px-10 rounded-lg shadow-xl transition duration-300 transform hover:scale-105 text-xl" id="order-now-button">
+                        Order Now
+                    </button>
+                </div>
+            `;
+
+            let content;
+            switch (state.currentPage) {
+                case 'home':
+                    content = HomePage;
+                    break;
+                case 'crochet-projects':
+                    content = renderProjectsPage('Crochet Projects', state.crochetProjects);
+                    break;
+                case 'beaded-projects':
+                    content = renderProjectsPage('Beaded Projects', state.beadedProjects);
+                    break;
+                case 'place-your-order':
+                    content = OrderPage;
+                    break;
+                default:
+                    content = HomePage;
+            }
+
+            // Main Layout
+            appRoot.innerHTML = `
+                <!-- Background with Floral/Pink Theme -->
+                <div class="min-h-screen font-sans bg-${secondaryPink} p-4 md:p-8"
+                    style="background-image: url('https://placehold.co/1/FFD1DC'); background-size: cover; background-attachment: fixed;">
+
+                    <!-- Loading / Error Message -->
+                    ${state.loading ? `
+                        <div class="flex items-center justify-center h-screen text-pink-700 text-xl">Loading Artyy Crochet...</div>
+                    ` : state.error ? `
+                        <div class="flex items-center justify-center h-screen text-red-600 text-xl">${state.error}</div>
+                    ` : `
+                        <!-- Header and Navigation -->
+                        <header class="max-w-7xl mx-auto mb-8 flex justify-between items-center p-4 bg-white bg-opacity-95 rounded-2xl shadow-xl border-b-4 border-pink-400">
+                            <h1 class="text-3xl font-extrabold text-pink-600 tracking-wider">Artyy Crochet</h1>
+                            <nav class="flex items-center space-x-4">
+                                <button onclick="window.navigate('home')" class="nav-btn ${state.currentPage === 'home' ? 'nav-active' : ''}">Home</button>
+                                <button onclick="window.navigate('crochet-projects')" class="nav-btn ${state.currentPage === 'crochet-projects' ? 'nav-active' : ''}">Crochet Projects</button>
+                                <button onclick="window.navigate('beaded-projects')" class="nav-btn ${state.currentPage === 'beaded-projects' ? 'nav-active' : ''}">Beaded Projects</button>
+                                <button onclick="window.navigate('place-your-order')" class="nav-btn ${state.currentPage === 'place-your-order' ? 'nav-active' : ''}">Place Your Order</button>
+
+                                <!-- Admin 'Update' Button (Top Right, visible only to Admin) -->
+                                ${state.isAdmin ? `
+                                    <button onclick="window.toggleEditMode()" class="bg-pink-700 hover:bg-pink-800 text-white font-bold py-2 px-4 rounded-full shadow-lg transition duration-200">
+                                        ${state.isEditing ? 'Save Changes' : 'Update'}
+                                    </button>
+                                ` : ''}
+                            </nav>
+                        </header>
+
+                        <!-- Page Content -->
+                        <main>
+                            ${content}
+                        </main>
+
+                        <!-- Order Modal -->
+                        ${OrderModal}
+                    `}
+                </div>
+                <!-- Message Container for Feedback -->
+                <div id="message-container"></div>
+
+                <style>
+                    /* Custom styles for the pink/floral theme */
+                    .nav-btn {
+                        padding: 8px 16px;
+                        border-radius: 9999px; /* Full rounded corners */
+                        color: #4a5568; /* Gray text default */
+                        font-weight: 500;
+                        transition: background-color 0.2s, color 0.2s;
+                    }
+                    .nav-btn:hover {
+                        background-color: #fce7f3; /* Pink-50 on hover */
+                        color: #db2777; /* Pink-700 on hover */
+                    }
+                    .nav-active {
+                        background-color: #fbcfe8; /* Pink-200 for active */
+                        color: #9d174d; /* Pink-800 for active */
+                        font-weight: 700;
+                    }
+                </style>
+            `;
+        };
+
+        // --- Order Submission Handler ---
+        window.handleOrderSubmit = (e) => {
+            const name = document.getElementById('order-name').value;
+            const gmail = document.getElementById('order-gmail').value;
+            const projectName = document.getElementById('order-project-name').value;
+
+            if (name && gmail && projectName) {
+                window.submitOrder({ name, gmail, projectName });
+                window.toggleOrderModal(false);
+            } else {
+                showTempMessage('Please fill out all fields correctly.', true);
+            }
+        };
+
+
+        // Initialize the app when the window loads
+        window.onload = window.setupFirebaseAndAuth;
+    </script>
+</head>
+<body class="font-inter">
+    <div id="app-root">
+        <!-- Content will be rendered here by JavaScript -->
+    </div>
+</body>
+</html>
+
